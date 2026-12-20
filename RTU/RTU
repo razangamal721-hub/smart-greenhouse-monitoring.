@@ -1,0 +1,346 @@
+#include <Fuzzy.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "DHT.h"
+
+LiquidCrystal_I2C lcd(0x27, 20, 4);
+#define DHTPIN 2
+#define DHTTYPE DHT11
+
+DHT dht(DHTPIN, DHTTYPE);
+
+Fuzzy *fuzzy = new Fuzzy();
+int fan1 = 3; // pwm
+int fan2 = 5; // pwm
+int fan3 = 6; // pwm
+
+const int UP = 7;
+const int DOWN = 8;
+const int ok = 9;
+
+int T_threshold = 25;
+int H_threshold = 35;
+int SET = 0;
+
+boolean T_condition = true;
+boolean H_condition = true;
+
+int set_temperature = 0;
+int set_hum = 0;
+uint32_t lastReport = 0;
+
+void setup() {
+  Serial.begin(9600);
+  randomSeed(analogRead(4));
+
+  ///////// fuzzy input //////////////
+  FuzzyInput *temp = new FuzzyInput(1);
+  FuzzyInput *hum = new FuzzyInput(2);
+
+  FuzzySet *lowT = new FuzzySet(0, 10, 10, 20);
+  FuzzySet *lowH = new FuzzySet(0, 30, 30, 40);
+  temp->addFuzzySet(lowT);
+  hum->addFuzzySet(lowH);
+
+  FuzzySet *midT = new FuzzySet(15, 25, 25, 30);
+  FuzzySet *midH = new FuzzySet(30, 40, 40, 50);
+  temp->addFuzzySet(midT);
+  hum->addFuzzySet(midH);
+
+  FuzzySet *highT = new FuzzySet(38, 45, 45, 50);
+  FuzzySet *highH = new FuzzySet(40, 60, 60, 70);
+  temp->addFuzzySet(highT);
+  hum->addFuzzySet(highH);
+
+  fuzzy->addFuzzyInput(temp);
+  fuzzy->addFuzzyInput(hum);
+
+  /////////// fuzzy output /////////////
+  FuzzyOutput *fan = new FuzzyOutput(1);
+  FuzzySet *slow = new FuzzySet(0, 40, 40, 60);
+  fan->addFuzzySet(slow);
+  FuzzySet *average = new FuzzySet(50, 70, 70, 100);
+  fan->addFuzzySet(average);
+  FuzzySet *fast = new FuzzySet(90, 140, 140, 250);
+  fan->addFuzzySet(fast);
+  FuzzySet *off = new FuzzySet(0, 0, 0, 0);
+  fan->addFuzzySet(off);
+  fuzzy->addFuzzyOutput(fan);
+
+  FuzzyOutput *fanH = new FuzzyOutput(2);
+  FuzzySet *slowH = new FuzzySet(0, 40, 40, 60);
+  fanH->addFuzzySet(slowH);
+  FuzzySet *averageH = new FuzzySet(50, 70, 70, 100);
+  fanH->addFuzzySet(averageH);
+  FuzzySet *fastH = new FuzzySet(90, 140, 140, 250);
+  fanH->addFuzzySet(fastH);
+  FuzzySet *offH = new FuzzySet(0, 0, 0, 0);
+  fanH->addFuzzySet(offH);
+  fuzzy->addFuzzyOutput(fanH);
+
+  /////////// Rules //////////////
+  /// Rule 01
+  FuzzyRuleAntecedent *iftempLOw = new FuzzyRuleAntecedent();
+  iftempLOw->joinSingle(lowT);
+  FuzzyRuleConsequent *thenfanOFF = new FuzzyRuleConsequent();
+  thenfanOFF->addOutput(off);
+  FuzzyRule *fuzzyRule01 = new FuzzyRule(1, iftempLOw, thenfanOFF);
+  fuzzy->addFuzzyRule(fuzzyRule01);
+
+  ///// Rule 02
+  FuzzyRuleAntecedent *ifmidT = new FuzzyRuleAntecedent();
+  ifmidT->joinSingle(midT);
+  FuzzyRuleConsequent *thenSpeedlow = new FuzzyRuleConsequent();
+  thenSpeedlow->addOutput(slow);
+  FuzzyRule *fuzzyRule02 = new FuzzyRule(2, ifmidT, thenSpeedlow);
+  fuzzy->addFuzzyRule(fuzzyRule02);
+
+  /// Rule 03
+  FuzzyRuleAntecedent *iftempH = new FuzzyRuleAntecedent();
+  iftempH->joinSingle(highT);
+  FuzzyRuleConsequent *thenSpeedFast = new FuzzyRuleConsequent();
+  thenSpeedFast->addOutput(fast);
+  FuzzyRule *fuzzyRule03 = new FuzzyRule(3, iftempH, thenSpeedFast);
+  fuzzy->addFuzzyRule(fuzzyRule03);
+
+  //////////// rules for humidity //////////////
+  FuzzyRuleAntecedent *ifHumLow = new FuzzyRuleAntecedent();
+  ifHumLow->joinSingle(lowH);
+  FuzzyRuleConsequent *thenfanHOFF = new FuzzyRuleConsequent();
+  thenfanHOFF->addOutput(off);
+  FuzzyRule *fuzzyRule04 = new FuzzyRule(4, ifHumLow, thenfanHOFF);
+  fuzzy->addFuzzyRule(fuzzyRule04);
+
+  ///// Rule 02
+  FuzzyRuleAntecedent *ifmidH = new FuzzyRuleAntecedent();
+  ifmidH->joinSingle(midH);
+  FuzzyRuleConsequent *thenSpeedlowH = new FuzzyRuleConsequent();
+  thenSpeedlowH->addOutput(slow);
+  FuzzyRule *fuzzyRule05 = new FuzzyRule(5, ifmidH, thenSpeedlowH);
+  fuzzy->addFuzzyRule(fuzzyRule05);
+
+  /// Rule 03
+  FuzzyRuleAntecedent *ifHumH = new FuzzyRuleAntecedent();
+  ifHumH->joinSingle(highH);
+  FuzzyRuleConsequent *thenSpeedFastH = new FuzzyRuleConsequent();
+  thenSpeedFastH->addOutput(fast);
+  FuzzyRule *fuzzyRule06 = new FuzzyRule(6, ifHumH, thenSpeedFastH);
+  fuzzy->addFuzzyRule(fuzzyRule06);
+
+////////////////////////////////////////
+  pinMode(ok, INPUT);
+  pinMode(UP, INPUT);
+  pinMode(DOWN, INPUT);
+  pinMode(10, OUTPUT);
+  pinMode(11, OUTPUT);
+  pinMode(12, OUTPUT);
+
+  dht.begin();
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Wireless Monitoring ");
+  lcd.setCursor(0, 1);
+  lcd.print("of smart Green House.");
+  lcd.setCursor(0, 2);
+  lcd.print("based on AI tech.");
+  delay(1000);
+  lcd.clear();
+
+  pinMode(fan1, OUTPUT);
+  pinMode(fan2, OUTPUT);
+  pinMode(fan3, OUTPUT);
+}
+
+void loop() {
+  if (SET == 0) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Set Temperature:");
+    lcd.setCursor(0, 1);
+    lcd.print(T_threshold);
+    lcd.print(" *C");
+
+    while (T_condition) {
+      if (digitalRead(UP) == HIGH) {
+        T_threshold = T_threshold + 1;
+        lcd.setCursor(0, 1);
+        lcd.print(T_threshold);
+        lcd.print(" *C");
+        delay(200);
+      }
+      if (digitalRead(DOWN) == HIGH) {
+        T_threshold = T_threshold - 1;
+        lcd.setCursor(0, 1);
+        lcd.print(T_threshold);
+        lcd.print(" *C");
+        delay(200);
+      }
+      if (digitalRead(ok) == HIGH) {
+        delay(200);
+        set_temperature = T_threshold;
+        T_condition = false;
+      }
+    }
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Set Humidity:");
+    lcd.setCursor(0, 1);
+    lcd.print(H_threshold);
+    lcd.print("%");
+    delay(100);
+
+    while (H_condition) {
+      if (digitalRead(UP) == HIGH) {
+        H_threshold = H_threshold + 1;
+        lcd.setCursor(0, 1);
+        lcd.print(H_threshold);
+        lcd.print("%");
+        delay(100);
+      }
+      if (digitalRead(DOWN) == HIGH) {
+        H_threshold = H_threshold - 1;
+        lcd.setCursor(0, 1);
+        lcd.print(H_threshold);
+        lcd.print("%");
+        delay(200);
+      }
+      if (digitalRead(ok) == HIGH) {
+        delay(100);
+        set_hum = H_threshold;
+        H_condition = false;
+      }
+    }
+
+    delay(2000);
+    lcd.clear();
+    SET = 1;
+  }
+
+  /////////////// Set end //////////////////////
+  int h = dht.readHumidity();
+  int t = dht.readTemperature();
+
+  int ldr = analogRead(A3);
+  ldr = map(ldr, 0, 1023, 0, 99);
+
+  int tds = analogRead(A0);
+  // tds = map(tds, 0, 1023, 0, 1700);
+  // tds = t + 120;
+
+  int ph = analogRead(A1);
+  ph = map(ph, 0, 1023, 0, 9);
+
+  int level = analogRead(A2);
+  level = map(level, 0, 1023, 99, 0);
+
+  ////////////////////////////////////////
+  lcd.setCursor(0, 0);
+  lcd.print("set.T:");
+  lcd.print(set_temperature);
+  lcd.setCursor(10, 0);
+  lcd.print("Act.T:");
+  lcd.print(t);
+
+  lcd.setCursor(0, 1);
+  lcd.print("set.H:");
+  lcd.print(set_hum);
+  lcd.setCursor(10, 1);
+  lcd.print("Act.H:");
+  lcd.print(h);
+
+  lcd.setCursor(0, 2);
+  lcd.print("TDS:");
+  lcd.print(tds);
+  lcd.setCursor(10, 2);
+  lcd.print("pH:");
+  lcd.print(ph);
+
+  lcd.setCursor(0, 3);
+  lcd.print("light:");
+  lcd.print(ldr);
+  lcd.setCursor(10, 3);
+  lcd.print("level:");
+  lcd.print(level);
+
+  // Serial.println("system data");
+  // Serial.print("system temp "); Serial.println(t);
+  // Serial.print("system hum "); Serial.println(h);
+  // Serial.print("water TDS "); Serial.println(tds);
+  // Serial.print("water ph "); Serial.println(ph);
+  // Serial.print("system light "); Serial.println(ldr);
+  // Serial.print("water level "); Serial.println(level);
+  // Serial.println("/////////////////////////////////////");
+
+  fuzzy->setInput(1, t);
+  fuzzy->fuzzify();
+  int output1 = fuzzy->defuzzify(1);
+  output1 = map(t, 0, 60, 0, 250);
+  // Serial.print(output1); Serial.print(" ");
+
+  fuzzy->setInput(2, h);
+  fuzzy->fuzzify();
+  int output2 = fuzzy->defuzzify(1);
+  output2 = map(h, 0, 100, 0, 250);
+  // Serial.println(output2);
+
+  delay(1000);
+  ////////////////////////////////////
+
+  if (set_temperature > t) {
+    digitalWrite(fan1, 0);
+  }
+  if (set_temperature <= t) {
+    analogWrite(fan1, t + 120);
+  }
+
+  /////////////// if
+  if (set_hum > h) {
+    digitalWrite(fan3, 1);
+    digitalWrite(fan2, 0);
+  }
+  if (set_hum <= h) {
+    analogWrite(fan2, h + 150);
+    digitalWrite(fan3, 0);
+  }
+
+// analogWrite(12, ldr);
+  if (ldr < 50) {
+    digitalWrite(12, 1);
+  }
+  if (ldr >= 50) {
+    digitalWrite(12, 0);
+  }
+
+  ///////////////////
+  if (level < 80) {
+    digitalWrite(11, 1);
+    digitalWrite(10, 0);
+  } else if (tds > 150 or ph <= 8) {
+    digitalWrite(11, 0);
+    digitalWrite(10, 1);
+  }
+
+  if (millis() - lastReport > 5000) {
+    lcd.clear();
+    // Serial.println("**********");
+    Serial.print(h);
+    Serial.print(',');
+    Serial.print(t);
+    Serial.print(',');
+    Serial.print(ldr);
+    Serial.print(',');
+    Serial.print(tds);
+    Serial.print(',');
+    Serial.print(ph);
+    Serial.print(',');
+    Serial.println(level);
+    delay(1000);
+    // Serial.println('L');
+    // delay(1000);
+    // Serial.println("Check system for maintenance");
+    // Serial.println("********");
+    lastReport = millis();
+  }
+}
